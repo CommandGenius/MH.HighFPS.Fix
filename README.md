@@ -1,0 +1,1 @@
+Basically unties the game's NPC AI from the framerate
