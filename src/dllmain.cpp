@@ -541,6 +541,19 @@ static const ImmPatch frameLimitPatches[] =
 	{ 0x4D889D, 10, 6, { 0xC7, 0x05, 0x80, 0x62, 0x75, 0x00, 0x05, 0x00, 0x00, 0x00 }, 1 },
 };
 
+static const BYTE frameLimiterCode[] = { 0x74, 0x1E, 0xE8, 0x11, 0x0D, 0x00, 0x00, 0xE8, 0x3C, 0x0E, 0x00, 0x00 };
+
+static void __declspec(naked) patch_FrameLimiter()
+{
+	__asm
+	{
+		cmp byte ptr ds:[0x756230], 0
+		push ebx
+		push 0x4D76B8
+		ret
+	}
+}
+
 static const BYTE launcherCallCode[]  = { 0xFF, 0x15, 0xBC, 0xB4, 0x81, 0x00 };
 static const BYTE numVideoModesCode[] = { 0x51, 0x8B, 0x0D, 0x9C, 0x27, 0x82, 0x00, 0x6A, 0x00 };
 
@@ -577,6 +590,10 @@ static bool VerifyAll()
 	for ( const ImmPatch &p : frameLimitPatches )
 		if ( !Readable(p.addr, p.len) || memcmp((void*)p.addr, p.bytes, p.len) != 0 )
 			ok = false;
+
+	if ( !Readable(0x4D76B8, sizeof(frameLimiterCode)) ||
+		memcmp((void*)0x4D76B8, frameLimiterCode, sizeof(frameLimiterCode)) != 0 )
+		ok = false;
 
 	if ( gSettings.bFixWindowIcon )
 	{
@@ -645,6 +662,11 @@ static void ApplyAll()
 
 	for ( const ImmPatch &p : frameLimitPatches )
 		WriteMem(p.addr + p.immOff, &p.value, 1);
+	if ( Readable(0x4BDD49, 5) && *(BYTE*)0x4BDD49 == 0xE8 && CallTarget(0x4BDD49) == 0x4D76B0 )
+	{
+		const LONG rel = (LONG)((DWORD)patch_FrameLimiter - (0x4BDD49 + 5));
+		WriteMem(0x4BDD49 + 1, &rel, 4);
+	}
 	timeBeginPeriod(1);
 
 	if ( gSettings.bSkipLauncher )
