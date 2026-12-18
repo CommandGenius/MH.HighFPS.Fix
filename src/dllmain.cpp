@@ -22,6 +22,7 @@ extern "C" volatile float gfCloudDrift      = 0.001f;
 extern "C" volatile float gfCloudSpin       = 0.3f;
 extern "C" volatile float gfFlareTurn       = 1.5f;
 extern "C" volatile float gfDropSlide       = 0.0f;
+extern "C" volatile float gfMouseLookScale  = 1.0f;
 
 static AiClock        gClock;
 static volatile DWORD gLastHookFrame = 0;
@@ -59,8 +60,9 @@ static LONGLONG RealTimeUs()
 
 static int  (__cdecl *TimerUpdateCB)();
 static int  (__fastcall *RestCheckCB)(void*, void*);
-extern "C" void *RandomCB   = NULL;
-extern "C" void *AirScaleCB = NULL;
+extern "C" void *RandomCB    = NULL;
+extern "C" void *AirScaleCB  = NULL;
+extern "C" void *MouseLookCB = NULL;
 
 static void AdvanceTick(double seconds)
 {
@@ -100,6 +102,7 @@ static void AdvanceTick(double seconds)
 	gfCloudSpin       = *(volatile float*)0x7C5914 * narrow;
 	gfFlareTurn       = *(volatile float*)0x7A7B64 * narrow;
 	gfDropSlide       = *(volatile float*)0x7A2358 * narrow;
+	gfMouseLookScale  = seconds > 0.0 && seconds < 1.0 / AI_RATE ? (float)(1.0 / AI_RATE / seconds) : 1.0f;
 }
 
 static int __cdecl patch_TimerUpdate()
@@ -202,6 +205,23 @@ static void __declspec(naked) patch_SpinKeep()
 		popad
 		lea edx, [ebx + 0x5C]
 		ret
+	}
+}
+
+static void __declspec(naked) patch_MouseLook()
+{
+	__asm
+	{
+		cmp dword ptr [ecx + 0x87C], 0
+		je turn
+		fld dword ptr [esp + 4]
+		fmul dword ptr [gfMouseLookScale]
+		fstp dword ptr [esp + 4]
+		fld dword ptr [esp + 8]
+		fmul dword ptr [gfMouseLookScale]
+		fstp dword ptr [esp + 8]
+	turn:
+		jmp dword ptr [MouseLookCB]
 	}
 }
 
@@ -731,6 +751,8 @@ static CallPatch callPatches[] =
 	{ 0x4560D8, 0x452750, (void*)patch_AudioService, (void**)&AudioServiceCB },
 	{ 0x474C23, 0x4D87D0, (void*)patch_TimerUpdate,  (void**)&TimerUpdateCB },
 	{ 0x48B76F, 0x42BB60, (void*)patch_AirKeep,      (void**)&AirScaleCB },
+	{ 0x46058F, 0x592010, (void*)patch_MouseLook,    (void**)&MouseLookCB },
+	{ 0x4605D5, 0x592010, (void*)patch_MouseLook,    (void**)&MouseLookCB },
 	{ 0x4CD5B5, 0x614D50, (void*)patch_FlickerRoll,  (void**)&RandomCB },
 	{ 0x5AFD5A, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
 	{ 0x5AFDF6, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
