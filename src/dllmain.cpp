@@ -23,6 +23,14 @@ extern "C" volatile float gfCloudSpin       = 0.3f;
 extern "C" volatile float gfFlareTurn       = 1.5f;
 extern "C" volatile float gfDropSlide       = 0.0f;
 extern "C" volatile float gfMouseLookScale  = 1.0f;
+extern "C" volatile float gfSpan            = 1.0f;
+extern "C" volatile float gfLookAheadStep   = 0.1f;
+extern "C" volatile float gfLookBlend       = 0.2f;
+extern "C" volatile float gfBoomIn          = 0.24f;
+extern "C" volatile float gfBoomOut         = 0.24f;
+extern "C" volatile float gfCamNearStep     = 0.05f;
+extern "C" volatile float gfCamFarStep      = 0.05f;
+extern "C" volatile float gfCamPullKeep     = 0.8f;
 
 static AiClock        gClock;
 static volatile DWORD gLastHookFrame = 0;
@@ -63,6 +71,8 @@ static int  (__fastcall *RestCheckCB)(void*, void*);
 extern "C" void *RandomCB    = NULL;
 extern "C" void *AirScaleCB  = NULL;
 extern "C" void *MouseLookCB = NULL;
+extern "C" void *ViewTurnCB  = NULL;
+extern "C" void *ViewMoveCB  = NULL;
 
 static void AdvanceTick(double seconds)
 {
@@ -103,6 +113,14 @@ static void AdvanceTick(double seconds)
 	gfFlareTurn       = *(volatile float*)0x7A7B64 * narrow;
 	gfDropSlide       = *(volatile float*)0x7A2358 * narrow;
 	gfMouseLookScale  = seconds > 0.0 && seconds < 1.0 / AI_RATE ? (float)(1.0 / AI_RATE / seconds) : 1.0f;
+	gfSpan            = narrow;
+	gfLookAheadStep   = *(volatile float*)0x7A1424 * narrow;
+	gfLookBlend       = (float)PartForFrame(*(volatile float*)0x7A142C, span);
+	gfBoomIn          = (float)PartForFrame(*(volatile float*)0x7A1064, span);
+	gfBoomOut         = (float)(pow(1.0 + *(volatile float*)0x7A1064, span) - 1.0);
+	gfCamNearStep     = *(volatile float*)0x7A1258 * narrow;
+	gfCamFarStep      = *(volatile float*)0x7A125C * narrow;
+	gfCamPullKeep     = (float)KeepForFrame(*(volatile float*)0x7A13CC, span);
 }
 
 static int __cdecl patch_TimerUpdate()
@@ -149,6 +167,11 @@ static bool __cdecl TickGate()
 static float __cdecl KeptPart(float keep)
 {
 	return (float)KeepForFrame(keep, gSpan);
+}
+
+static float __cdecl TakenPart(float part)
+{
+	return (float)PartForFrame(part, gSpan);
 }
 
 static int __fastcall patch_RestCheck(void *This, void *edx0)
@@ -222,6 +245,74 @@ static void __declspec(naked) patch_MouseLook()
 		fstp dword ptr [esp + 8]
 	turn:
 		jmp dword ptr [MouseLookCB]
+	}
+}
+
+static void __declspec(naked) patch_ViewTurnPart()
+{
+	__asm
+	{
+		pushad
+		push dword ptr [esp + 44]
+		call TakenPart
+		add esp, 4
+		fstp dword ptr [esp + 44]
+		popad
+		jmp dword ptr [ViewTurnCB]
+	}
+}
+
+static void __declspec(naked) patch_ViewMovePart()
+{
+	__asm
+	{
+		pushad
+		push dword ptr [esp + 44]
+		call TakenPart
+		add esp, 4
+		fstp dword ptr [esp + 44]
+		popad
+		jmp dword ptr [ViewMoveCB]
+	}
+}
+
+static void __declspec(naked) patch_ViewChangeStep()
+{
+	__asm
+	{
+		fld dword ptr [edi + 0x10]
+		fld dword ptr [edi + 0x14]
+		fmul dword ptr [gfSpan]
+		faddp st(1), st(0)
+		ret
+	}
+}
+
+static void __declspec(naked) patch_LookAtStep()
+{
+	__asm
+	{
+		mov dword ptr [ebx + 0x7CC], ecx
+		fld dword ptr [ebx + 0x7CC]
+		fmul dword ptr [gfSpan]
+		fstp dword ptr [ebx + 0x7CC]
+		ret
+	}
+}
+
+static void __declspec(naked) patch_FacingCount()
+{
+	__asm
+	{
+		pushad
+		call CountGate
+		test al, al
+		popad
+		jz done
+		add dword ptr [ebx + 0x78], 1
+	done:
+		push 0x56C81D
+		ret
 	}
 }
 
@@ -714,6 +805,11 @@ static const OperandPatch operandPatches[] =
 	{ 0x5CB379, 6, 2, { 0xD8, 0x0D, 0x0C, 0x59, 0x7C, 0x00 }, &gfCloudDrift },
 	{ 0x5CB3A3, 6, 2, { 0xD8, 0x05, 0x14, 0x59, 0x7C, 0x00 }, &gfCloudSpin },
 	{ 0x59C3A6, 6, 2, { 0xD8, 0x05, 0x64, 0x7B, 0x7A, 0x00 }, &gfFlareTurn },
+	{ 0x58F511, 6, 2, { 0xD8, 0x0D, 0x24, 0x14, 0x7A, 0x00 }, &gfLookAheadStep },
+	{ 0x58F529, 6, 2, { 0xD8, 0x0D, 0x24, 0x14, 0x7A, 0x00 }, &gfLookAheadStep },
+	{ 0x58BE53, 6, 2, { 0xD8, 0x0D, 0x2C, 0x14, 0x7A, 0x00 }, &gfLookBlend },
+	{ 0x58FA03, 6, 2, { 0xD8, 0x25, 0x00, 0x14, 0x7A, 0x00 }, &gfSpan },
+	{ 0x5901D8, 6, 2, { 0xD8, 0x05, 0x00, 0x14, 0x7A, 0x00 }, &gfSpan },
 
 	{ 0x5AFB08, 5, 1, { 0xA1, FRAME },             PULSE },
 	{ 0x5C8407, 6, 2, { 0x8B, 0x15, FRAME },       PULSE },
@@ -759,6 +855,8 @@ static CallPatch callPatches[] =
 	{ 0x5CE305, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
 	{ 0x5CE68A, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
 	{ 0x5D0540, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
+	{ 0x5916BF, 0x58D440, (void*)patch_ViewTurnPart, (void**)&ViewTurnCB },
+	{ 0x5916D1, 0x42BB60, (void*)patch_ViewMovePart, (void**)&ViewMoveCB },
 };
 
 struct PointerPatch
@@ -807,6 +905,7 @@ static const GatedPatch gatedPatches[] =
 	{ 0x59297B, 5, 5, { 0x66, 0x83, 0x46, 0x0C, 0x01 },                               TickGate },
 	{ 0x5C7AA9, 3, 5, { 0x83, 0xC6, 0xFB, 0x85, 0xF6 },                               TickGate },
 	{ 0x5C7AC6, 3, 9, { 0x83, 0xC3, 0x05, 0x81, 0xFB, 0xFF, 0x00, 0x00, 0x00 },       TickGate },
+	{ 0x58FA2A, 7, 7, { 0x83, 0xAF, 0x70, 0x02, 0x00, 0x00, 0x01 },                   TickGate },
 };
 
 struct DetourPatch
@@ -824,12 +923,33 @@ static const DetourPatch detourPatches[] =
 	{ 0x48C77B, 7, 0xE8, { 0xD9, 0xE8, 0xD8, 0xE1, 0x8D, 0x53, 0x5C },       (void*)patch_SpinKeep },
 	{ 0x5C7B11, 8, 0xE8, { 0xC7, 0x44, 0x24, 0x64, 0x01, 0x00, 0x00, 0x00 }, (void*)patch_RainMake },
 	{ 0x5C8482, 8, 0xE8, { 0x8B, 0x3D, 0x8C, 0x62, 0x75, 0x00, 0x85, 0xEF }, (void*)patch_RainOnTicks },
+	{ 0x58BD24, 6, 0xE8, { 0x89, 0x8B, 0xCC, 0x07, 0x00, 0x00 },             (void*)patch_LookAtStep },
+	{ 0x591727, 6, 0xE8, { 0xD9, 0x47, 0x10, 0xD8, 0x47, 0x14 },             (void*)patch_ViewChangeStep },
+	{ 0x56C810, 6, 0xE9, { 0x83, 0x43, 0x78, 0x01, 0xEB, 0x07 },             (void*)patch_FacingCount },
 };
 
 static const BYTE looseRestNextCode[] = { 0xD9, 0x5D, 0x38, 0x80, 0x45, 0x3C, 0x01 };
 static const BYTE looseRestSkipCode[] = { 0xDD, 0xD8, 0xEB, 0xE8 };
-static const BYTE dropSlideCode[]     = { 0xD8, 0x8B, 0xFC, 0x0C, 0x00, 0x00 };
-static const DWORD dropSlideSites[]   = { 0x59281D, 0x592843 };
+static const BYTE facingNextCode[]    = { 0x83, 0x7B, 0x78, 0x5A };
+
+struct FieldPatch
+{
+	DWORD addr;
+	BYTE  bytes[6];
+	const volatile void *target;
+};
+
+static const FieldPatch fieldPatches[] =
+{
+	{ 0x59281D, { 0xD8, 0x8B, 0xFC, 0x0C, 0x00, 0x00 }, &gfDropSlide },
+	{ 0x592843, { 0xD8, 0x8B, 0xFC, 0x0C, 0x00, 0x00 }, &gfDropSlide },
+	{ 0x58C39A, { 0xD8, 0xA6, 0xB8, 0x00, 0x00, 0x00 }, &gfBoomIn },
+	{ 0x58C3D8, { 0xD9, 0x86, 0xB8, 0x00, 0x00, 0x00 }, &gfBoomOut },
+	{ 0x58C60E, { 0xD8, 0x9E, 0xAC, 0x02, 0x00, 0x00 }, &gfCamNearStep },
+	{ 0x58C665, { 0xD8, 0xA6, 0xAC, 0x02, 0x00, 0x00 }, &gfCamNearStep },
+	{ 0x58C6A2, { 0xD8, 0x86, 0xB0, 0x02, 0x00, 0x00 }, &gfCamFarStep },
+	{ 0x591264, { 0xD9, 0x87, 0x20, 0x04, 0x00, 0x00 }, &gfCamPullKeep },
+};
 
 struct ImmPatch
 {
@@ -953,9 +1073,13 @@ static bool VerifyAll()
 		memcmp((void*)0x48C577, looseRestSkipCode, sizeof(looseRestSkipCode)) != 0 )
 		ok = false;
 
-	for ( const DWORD addr : dropSlideSites )
+	if ( !Readable(0x56C81D, sizeof(facingNextCode)) ||
+		memcmp((void*)0x56C81D, facingNextCode, sizeof(facingNextCode)) != 0 )
+		ok = false;
+
+	for ( const FieldPatch &p : fieldPatches )
 	{
-		if ( !Readable(addr, sizeof(dropSlideCode)) || memcmp((void*)addr, dropSlideCode, sizeof(dropSlideCode)) != 0 )
+		if ( !Readable(p.addr, sizeof(p.bytes)) || memcmp((void*)p.addr, p.bytes, sizeof(p.bytes)) != 0 )
 			ok = false;
 	}
 	if ( ok )
@@ -1060,12 +1184,12 @@ static void ApplyAll()
 		WriteMem(p.addr, site, p.len);
 	}
 
-	for ( const DWORD addr : dropSlideSites )
+	for ( const FieldPatch &p : fieldPatches )
 	{
-		BYTE site[6] = { 0xD8, 0x0D };
-		const DWORD target = (DWORD)&gfDropSlide;
+		BYTE site[6] = { p.bytes[0], (BYTE)((p.bytes[1] & 0x38) | 0x05) };
+		const DWORD target = (DWORD)p.target;
 		memcpy(site + 2, &target, 4);
-		WriteMem(addr, site, sizeof(site));
+		WriteMem(p.addr, site, sizeof(site));
 	}
 }
 

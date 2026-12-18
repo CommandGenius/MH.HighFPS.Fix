@@ -155,6 +155,13 @@ inline double KeepForFrame(double keep, double span)
 	return pow(keep, span);
 }
 
+inline double PartForFrame(double part, double span)
+{
+	if ( !(part > 0.0) || !(part < 1.0) )
+		return part;
+	return 1.0 - pow(1.0 - part, span);
+}
+
 inline float FrameSpan(float stepSeconds, float rateHz)
 {
 	float n = stepSeconds * rateHz;
