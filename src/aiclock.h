@@ -81,6 +81,80 @@ struct RateGate
 	}
 };
 
+struct StepSmoother
+{
+	double history[32];
+	int    count;
+	int    next;
+	int    outliers;
+	double debt;
+
+	void Reset()
+	{
+		count    = 0;
+		next     = 0;
+		outliers = 0;
+		debt     = 0.0;
+	}
+
+	void Push(double measured)
+	{
+		history[next] = measured;
+		next = (next + 1) % 32;
+		if ( count < 32 )
+			++count;
+	}
+
+	double Mean() const
+	{
+		double sum = 0.0;
+		for ( int i = 0; i < count; ++i )
+			sum += history[i];
+		return sum / count;
+	}
+
+	double Next(double measured)
+	{
+		if ( count >= 4 )
+		{
+			const double usual = Mean();
+			if ( measured > usual * 1.75 + 0.001 || measured < usual * 0.3 )
+			{
+				if ( ++outliers >= 4 )
+				{
+					Reset();
+					Push(measured);
+				}
+				return measured;
+			}
+		}
+		outliers = 0;
+		Push(measured);
+		if ( count < 4 )
+			return measured;
+
+		const double usual = Mean();
+		double step = usual + debt / 32.0;
+		if ( step < usual * 0.75 )
+			step = usual * 0.75;
+		if ( step > usual * 1.25 )
+			step = usual * 1.25;
+		debt += measured - step;
+		if ( debt > 0.05 )
+			debt = 0.05;
+		if ( debt < -0.05 )
+			debt = -0.05;
+		return step;
+	}
+};
+
+inline double KeepForFrame(double keep, double span)
+{
+	if ( !(keep > 0.0) || !(keep < 1.0) )
+		return keep;
+	return pow(keep, span);
+}
+
 inline float FrameSpan(float stepSeconds, float rateHz)
 {
 	float n = stepSeconds * rateHz;

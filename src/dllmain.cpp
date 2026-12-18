@@ -13,8 +13,25 @@ extern "C" volatile DWORD gAiClock       = 0;
 extern "C" volatile float gfTurnDeadzone = 1.0f;
 extern "C" volatile float gfLightDivisor = 8.0f;
 
+extern "C" volatile BYTE  gbTick            = 1;
+extern "C" volatile DWORD gTickNumber       = 0;
+extern "C" volatile DWORD gTickPulse        = 0;
+extern "C" volatile float gfBloodPoolStep   = 0.01f;
+extern "C" volatile float gfBodyTurnStep[2] = { 2.0f, 2.0f };
+extern "C" volatile float gfCloudDrift      = 0.001f;
+extern "C" volatile float gfCloudSpin       = 0.3f;
+extern "C" volatile float gfFlareTurn       = 1.5f;
+extern "C" volatile float gfDropSlide       = 0.0f;
+
 static AiClock        gClock;
 static volatile DWORD gLastHookFrame = 0;
+
+static StepSmoother   gSmoother;
+static LONGLONG       gLastSampleUs = 0;
+static double         gTickDebt     = 1.0 / 30.0;
+static double         gSpan         = 1.0;
+static DWORD          gShare        = 0xFFFFFFFF;
+static DWORD          gRandom       = 0x2545F491;
 
 static RateGate       gAudioGate;
 static LONGLONG       gAudioLastUs = 0;
@@ -38,6 +55,209 @@ static LONGLONG RealTimeUs()
 	LARGE_INTEGER now;
 	QueryPerformanceCounter(&now);
 	return now.QuadPart / freq.QuadPart * 1000000 + now.QuadPart % freq.QuadPart * 1000000 / freq.QuadPart;
+}
+
+static int  (__cdecl *TimerUpdateCB)();
+static int  (__fastcall *RestCheckCB)(void*, void*);
+extern "C" void *RandomCB   = NULL;
+extern "C" void *AirScaleCB = NULL;
+
+static void AdvanceTick(double seconds)
+{
+	gTickDebt += seconds;
+	if ( gTickDebt >= 1.0 / AI_RATE )
+	{
+		gTickDebt -= 1.0 / AI_RATE;
+		if ( gTickDebt > 1.0 / AI_RATE )
+			gTickDebt = 1.0 / AI_RATE;
+		gTickNumber = gTickNumber + 1;
+		gTickPulse  = gTickNumber;
+		gbTick      = 1;
+	}
+	else
+	{
+		gTickPulse = 0xFFFFFFFF;
+		gbTick     = 0;
+	}
+
+	double span = seconds * AI_RATE;
+	if ( !(span > 0.0) || span >= 1.0 )
+	{
+		span   = 1.0;
+		gShare = 0xFFFFFFFF;
+	}
+	else
+	{
+		gShare = (DWORD)(span * 4294967296.0);
+	}
+	gSpan = span;
+
+	const float narrow = (float)span;
+	gfBloodPoolStep   = *(volatile float*)0x7281B8 * narrow;
+	gfBodyTurnStep[0] = *(volatile float*)0x728080 * narrow;
+	gfBodyTurnStep[1] = *(volatile float*)0x728084 * narrow;
+	gfCloudDrift      = *(volatile float*)0x7C590C * narrow;
+	gfCloudSpin       = *(volatile float*)0x7C5914 * narrow;
+	gfFlareTurn       = *(volatile float*)0x7A7B64 * narrow;
+	gfDropSlide       = *(volatile float*)0x7A2358 * narrow;
+}
+
+static int __cdecl patch_TimerUpdate()
+{
+	const LONGLONG now = RealTimeUs();
+	const int result = TimerUpdateCB();
+
+	volatile float *const stepSeconds = (volatile float*)0x756284;
+	const DWORD stepMs = *(volatile DWORD*)0x756280;
+	double frameSeconds = 0.0;
+	bool measured = false;
+	if ( gLastSampleUs )
+	{
+		frameSeconds = (double)(now - gLastSampleUs) / 1000000.0;
+		const double difference = frameSeconds * 1000.0 - (double)stepMs;
+		measured = *(volatile DWORD*)0x756298 == 0 && stepMs < 200 && difference > -1.0 && difference < 1.0 &&
+				   frameSeconds > 0.0;
+	}
+	gLastSampleUs = now;
+	if ( !measured )
+		gSmoother.Reset();
+	else
+		*stepSeconds = (float)gSmoother.Next(frameSeconds);
+
+	AdvanceTick(*stepSeconds);
+	return result;
+}
+
+static bool __cdecl CountGate()
+{
+	DWORD x = gRandom;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	gRandom = x;
+	return x <= gShare;
+}
+
+static bool __cdecl TickGate()
+{
+	return gbTick != 0;
+}
+
+static float __cdecl KeptPart(float keep)
+{
+	return (float)KeepForFrame(keep, gSpan);
+}
+
+static int __fastcall patch_RestCheck(void *This, void *edx0)
+{
+	if ( !CountGate() )
+		return 0;
+	return RestCheckCB(This, edx0);
+}
+
+static void __declspec(naked) patch_LooseRest()
+{
+	__asm
+	{
+		pushad
+		call CountGate
+		test al, al
+		popad
+		jz skip
+		fld dword ptr [ebp + 0x38]
+		fadd dword ptr [esp]
+		push 0x48C518
+		ret
+	skip:
+		push 0x48C577
+		ret
+	}
+}
+
+static void __declspec(naked) patch_AirKeep()
+{
+	__asm
+	{
+		pushad
+		push dword ptr [esp + 44]
+		call KeptPart
+		add esp, 4
+		fstp dword ptr [esp + 44]
+		popad
+		jmp dword ptr [AirScaleCB]
+	}
+}
+
+static void __declspec(naked) patch_SpinKeep()
+{
+	__asm
+	{
+		fld1
+		fsub st(0), st(1)
+		pushad
+		sub esp, 4
+		fstp dword ptr [esp]
+		call KeptPart
+		add esp, 4
+		popad
+		lea edx, [ebx + 0x5C]
+		ret
+	}
+}
+
+static void __declspec(naked) patch_RandomOnTicks()
+{
+	__asm
+	{
+		cmp byte ptr [gbTick], 0
+		jne tick
+		or eax, 0xFFFFFFFF
+		ret
+	tick:
+		jmp dword ptr [RandomCB]
+	}
+}
+
+static void __declspec(naked) patch_FlickerRoll()
+{
+	__asm
+	{
+		call CountGate
+		test al, al
+		jz keep
+		jmp dword ptr [RandomCB]
+	keep:
+		lea eax, [ebp - 1]
+		ret
+	}
+}
+
+static void __declspec(naked) patch_RainOnTicks()
+{
+	__asm
+	{
+		cmp byte ptr [gbTick], 0
+		jne tick
+		or edi, 0xFFFFFFFF
+		ret
+	tick:
+		mov edi, dword ptr [gTickNumber]
+		test edi, ebp
+		ret
+	}
+}
+
+static void __declspec(naked) patch_RainMake()
+{
+	__asm
+	{
+		mov dword ptr [esp + 0x68], 0
+		cmp byte ptr [gbTick], 0
+		je done
+		mov dword ptr [esp + 0x68], 1
+	done:
+		ret
+	}
 }
 
 static void (__fastcall *AiFrameCB)(void*, void*);
@@ -428,7 +648,7 @@ struct OperandPatch
 	DWORD addr;
 	BYTE  len;
 	BYTE  opOff;
-	BYTE  bytes[6];
+	BYTE  bytes[7];
 	const volatile void *target;
 };
 
@@ -436,6 +656,9 @@ struct OperandPatch
 #define CLOCK  &gAiClock
 #define TURN   &gfTurnDeadzone
 #define LIGHT  &gfLightDivisor
+#define FRAME  0x8C, 0x62, 0x75, 0x00
+#define PULSE  &gTickPulse
+#define TICKS  &gTickNumber
 static const OperandPatch operandPatches[] =
 {
 	{ 0x40C1E0, 5, 1, { 0xA1, TICK },             CLOCK },
@@ -464,7 +687,28 @@ static const OperandPatch operandPatches[] =
 	{ 0x49AA6B, 6, 2, { 0xD8, 0x35, 0x5C, 0x7F, 0x72, 0x00 }, LIGHT },
 	{ 0x49AAA6, 6, 2, { 0xD8, 0x35, 0x5C, 0x7F, 0x72, 0x00 }, LIGHT },
 	{ 0x49AAE1, 6, 2, { 0xD8, 0x35, 0x5C, 0x7F, 0x72, 0x00 }, LIGHT },
+
+	{ 0x4B3342, 6, 2, { 0xD8, 0x05, 0xB8, 0x81, 0x72, 0x00 }, &gfBloodPoolStep },
+	{ 0x4A34C6, 6, 2, { 0xD9, 0x05, 0x80, 0x80, 0x72, 0x00 }, &gfBodyTurnStep[0] },
+	{ 0x4A3574, 6, 2, { 0xD9, 0x05, 0x84, 0x80, 0x72, 0x00 }, &gfBodyTurnStep[1] },
+	{ 0x5CB379, 6, 2, { 0xD8, 0x0D, 0x0C, 0x59, 0x7C, 0x00 }, &gfCloudDrift },
+	{ 0x5CB3A3, 6, 2, { 0xD8, 0x05, 0x14, 0x59, 0x7C, 0x00 }, &gfCloudSpin },
+	{ 0x59C3A6, 6, 2, { 0xD8, 0x05, 0x64, 0x7B, 0x7A, 0x00 }, &gfFlareTurn },
+
+	{ 0x5AFB08, 5, 1, { 0xA1, FRAME },             PULSE },
+	{ 0x5C8407, 6, 2, { 0x8B, 0x15, FRAME },       PULSE },
+	{ 0x5CDD2D, 6, 2, { 0x8B, 0x0D, FRAME },       PULSE },
+	{ 0x5CDE69, 6, 2, { 0x8B, 0x0D, FRAME },       PULSE },
+	{ 0x5CFAE4, 7, 3, { 0x0F, 0xB6, 0x0D, FRAME }, PULSE },
+	{ 0x5D0146, 6, 2, { 0x8B, 0x15, FRAME },       PULSE },
+	{ 0x5AFD6E, 6, 2, { 0x8B, 0x0D, FRAME },       TICKS },
+	{ 0x5AFE0C, 6, 2, { 0x8B, 0x0D, FRAME },       TICKS },
+	{ 0x5CE2F0, 6, 2, { 0x8B, 0x1D, FRAME },       TICKS },
+	{ 0x5D0514, 6, 2, { 0x8B, 0x3D, FRAME },       TICKS },
 };
+#undef FRAME
+#undef PULSE
+#undef TICKS
 #undef TICK
 #undef CLOCK
 #undef TURN
@@ -485,6 +729,14 @@ static CallPatch callPatches[] =
 	{ 0x4E9985, 0x4EA1B0, (void*)patch_RadarFade,    (void**)&RadarFadeCB },
 	{ 0x5685B0, 0x568060, (void*)patch_AimTrack,     (void**)&AimTrackCB },
 	{ 0x4560D8, 0x452750, (void*)patch_AudioService, (void**)&AudioServiceCB },
+	{ 0x474C23, 0x4D87D0, (void*)patch_TimerUpdate,  (void**)&TimerUpdateCB },
+	{ 0x48B76F, 0x42BB60, (void*)patch_AirKeep,      (void**)&AirScaleCB },
+	{ 0x4CD5B5, 0x614D50, (void*)patch_FlickerRoll,  (void**)&RandomCB },
+	{ 0x5AFD5A, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
+	{ 0x5AFDF6, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
+	{ 0x5CE305, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
+	{ 0x5CE68A, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
+	{ 0x5D0540, 0x614D50, (void*)patch_RandomOnTicks, (void**)&RandomCB },
 };
 
 struct PointerPatch
@@ -496,8 +748,12 @@ struct PointerPatch
 	void **orig;
 };
 
-static const PointerPatch pedPhysicsPatches[] =
+static const PointerPatch physicsPatches[] =
 {
+	{ 0x724AA0, 0x490E20, { 0x53, 0x8B, 0x51, 0x20, 0x83, 0x7A, 0x5C, 0x00 },
+	  (void*)patch_RestCheck,    (void**)&RestCheckCB },
+	{ 0x724AF0, 0x490E20, { 0x53, 0x8B, 0x51, 0x20, 0x83, 0x7A, 0x5C, 0x00 },
+	  (void*)patch_RestCheck,    (void**)&RestCheckCB },
 	{ 0x724B18, 0x48F550, { 0xD9, 0xEE, 0xD8, 0x99, 0x88, 0x00, 0x00, 0x00 },
 	  (void*)patch_PedGravity,   (void**)&PedGravityCB },
 	{ 0x724B2C, 0x48F6F0, { 0x53, 0x89, 0xCB, 0x83, 0xEC, 0x20, 0x83, 0x7B },
@@ -511,19 +767,47 @@ struct GatedPatch
 	DWORD addr;
 	BYTE  gatedLen;
 	BYTE  totalLen;
-	BYTE  bytes[8];
+	BYTE  bytes[10];
+	bool (__cdecl *gate)();
 };
 
 static const GatedPatch gatedPatches[] =
 {
-	{ 0x451394, 7, 7, { 0x83, 0x83, 0x80, 0xCB, 0x00, 0x00, 0x01 } },
-	{ 0x4514B9, 7, 7, { 0x83, 0x83, 0x88, 0xCB, 0x00, 0x00, 0x01 } },
-	{ 0x44BECE, 7, 7, { 0x83, 0x83, 0x24, 0x06, 0x00, 0x00, 0x01 } },
-	{ 0x44BF3F, 7, 7, { 0x83, 0x83, 0x24, 0x06, 0x00, 0x00, 0x01 } },
-	{ 0x5A8FA3, 4, 8, { 0x83, 0x46, 0x0C, 0x01, 0x83, 0x7E, 0x0C, 0x1E } },
-	{ 0x5B2CB3, 4, 8, { 0x83, 0x46, 0x0C, 0x01, 0x83, 0x7E, 0x0C, 0x1E } },
-	{ 0x5B52B3, 4, 8, { 0x83, 0x46, 0x0C, 0x01, 0x83, 0x7E, 0x0C, 0x1E } },
+	{ 0x451394, 7, 7, { 0x83, 0x83, 0x80, 0xCB, 0x00, 0x00, 0x01 },                   AudioGateOpen },
+	{ 0x4514B9, 7, 7, { 0x83, 0x83, 0x88, 0xCB, 0x00, 0x00, 0x01 },                   AudioGateOpen },
+	{ 0x44BECE, 7, 7, { 0x83, 0x83, 0x24, 0x06, 0x00, 0x00, 0x01 },                   AudioGateOpen },
+	{ 0x44BF3F, 7, 7, { 0x83, 0x83, 0x24, 0x06, 0x00, 0x00, 0x01 },                   AudioGateOpen },
+	{ 0x5A8FA3, 4, 8, { 0x83, 0x46, 0x0C, 0x01, 0x83, 0x7E, 0x0C, 0x1E },             AudioGateOpen },
+	{ 0x5B2CB3, 4, 8, { 0x83, 0x46, 0x0C, 0x01, 0x83, 0x7E, 0x0C, 0x1E },             AudioGateOpen },
+	{ 0x5B52B3, 4, 8, { 0x83, 0x46, 0x0C, 0x01, 0x83, 0x7E, 0x0C, 0x1E },             AudioGateOpen },
+	{ 0x560619, 7, 7, { 0x83, 0x83, 0x84, 0x05, 0x00, 0x00, 0x01 },                   CountGate },
+	{ 0x560622, 7, 7, { 0x83, 0x83, 0x84, 0x05, 0x00, 0x00, 0x01 },                   CountGate },
+	{ 0x59297B, 5, 5, { 0x66, 0x83, 0x46, 0x0C, 0x01 },                               TickGate },
+	{ 0x5C7AA9, 3, 5, { 0x83, 0xC6, 0xFB, 0x85, 0xF6 },                               TickGate },
+	{ 0x5C7AC6, 3, 9, { 0x83, 0xC3, 0x05, 0x81, 0xFB, 0xFF, 0x00, 0x00, 0x00 },       TickGate },
 };
+
+struct DetourPatch
+{
+	DWORD addr;
+	BYTE  len;
+	BYTE  opcode;
+	BYTE  bytes[8];
+	void *hook;
+};
+
+static const DetourPatch detourPatches[] =
+{
+	{ 0x48C512, 6, 0xE9, { 0xD9, 0x45, 0x38, 0xD8, 0x04, 0x24 },             (void*)patch_LooseRest },
+	{ 0x48C77B, 7, 0xE8, { 0xD9, 0xE8, 0xD8, 0xE1, 0x8D, 0x53, 0x5C },       (void*)patch_SpinKeep },
+	{ 0x5C7B11, 8, 0xE8, { 0xC7, 0x44, 0x24, 0x64, 0x01, 0x00, 0x00, 0x00 }, (void*)patch_RainMake },
+	{ 0x5C8482, 8, 0xE8, { 0x8B, 0x3D, 0x8C, 0x62, 0x75, 0x00, 0x85, 0xEF }, (void*)patch_RainOnTicks },
+};
+
+static const BYTE looseRestNextCode[] = { 0xD9, 0x5D, 0x38, 0x80, 0x45, 0x3C, 0x01 };
+static const BYTE looseRestSkipCode[] = { 0xDD, 0xD8, 0xEB, 0xE8 };
+static const BYTE dropSlideCode[]     = { 0xD8, 0x8B, 0xFC, 0x0C, 0x00, 0x00 };
+static const DWORD dropSlideSites[]   = { 0x59281D, 0x592843 };
 
 struct ImmPatch
 {
@@ -619,7 +903,7 @@ static bool VerifyAll()
 			ok = false;
 	}
 
-	for ( const PointerPatch &p : pedPhysicsPatches )
+	for ( const PointerPatch &p : physicsPatches )
 	{
 		if ( !Readable(p.addr, 4) || *(DWORD*)p.addr != p.expected ||
 			!Readable(p.expected, sizeof(p.code)) || memcmp((void*)p.expected, p.code, sizeof(p.code)) != 0 )
@@ -633,6 +917,23 @@ static bool VerifyAll()
 	for ( const GatedPatch &p : gatedPatches )
 	{
 		if ( !Readable(p.addr, p.totalLen) || memcmp((void*)p.addr, p.bytes, p.totalLen) != 0 )
+			ok = false;
+	}
+
+	for ( const DetourPatch &p : detourPatches )
+	{
+		if ( !Readable(p.addr, p.len) || memcmp((void*)p.addr, p.bytes, p.len) != 0 )
+			ok = false;
+	}
+	if ( !Readable(0x48C518, sizeof(looseRestNextCode)) ||
+		memcmp((void*)0x48C518, looseRestNextCode, sizeof(looseRestNextCode)) != 0 ||
+		!Readable(0x48C577, sizeof(looseRestSkipCode)) ||
+		memcmp((void*)0x48C577, looseRestSkipCode, sizeof(looseRestSkipCode)) != 0 )
+		ok = false;
+
+	for ( const DWORD addr : dropSlideSites )
+	{
+		if ( !Readable(addr, sizeof(dropSlideCode)) || memcmp((void*)addr, dropSlideCode, sizeof(dropSlideCode)) != 0 )
 			ok = false;
 	}
 	if ( ok )
@@ -695,7 +996,7 @@ static void ApplyAll()
 		WriteMem(0x737184, &select, 4);
 	}
 
-	for ( const PointerPatch &p : pedPhysicsPatches )
+	for ( const PointerPatch &p : physicsPatches )
 	{
 		*p.orig = (void*)p.expected;
 		const DWORD hook = (DWORD)p.hook;
@@ -710,7 +1011,7 @@ static void ApplyAll()
 		BYTE *t = thunk;
 		*t++ = 0x60;
 		*t++ = 0xE8;
-		const LONG relGate = (LONG)((DWORD)AudioGateOpen - ((DWORD)t + 4));
+		const LONG relGate = (LONG)((DWORD)p.gate - ((DWORD)t + 4));
 		memcpy(t, &relGate, 4); t += 4;
 		*t++ = 0x84; *t++ = 0xC0;
 		*t++ = 0x61;
@@ -718,7 +1019,7 @@ static void ApplyAll()
 		memcpy(t, p.bytes, p.totalLen); t += p.totalLen;
 		*t++ = 0xC3;
 
-		BYTE site[8];
+		BYTE site[10];
 		site[0] = 0xE8;
 		const LONG rel = (LONG)((DWORD)thunk - (p.addr + 5));
 		memcpy(site + 1, &rel, 4);
@@ -726,6 +1027,24 @@ static void ApplyAll()
 		WriteMem(p.addr, site, p.totalLen);
 	}
 	FlushInstructionCache(GetCurrentProcess(), gThunks, THUNK_SIZE * _countof(gatedPatches));
+
+	for ( const DetourPatch &p : detourPatches )
+	{
+		BYTE site[8];
+		site[0] = p.opcode;
+		const LONG rel = (LONG)((DWORD)p.hook - (p.addr + 5));
+		memcpy(site + 1, &rel, 4);
+		memset(site + 5, 0x90, sizeof(site) - 5);
+		WriteMem(p.addr, site, p.len);
+	}
+
+	for ( const DWORD addr : dropSlideSites )
+	{
+		BYTE site[6] = { 0xD8, 0x0D };
+		const DWORD target = (DWORD)&gfDropSlide;
+		memcpy(site + 2, &target, 4);
+		WriteMem(addr, site, sizeof(site));
+	}
 }
 
 #define INI_SECTION "Main"
